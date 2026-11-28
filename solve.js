@@ -26,10 +26,13 @@
 // same bytes): lines are interned to small integers once, so every line
 // comparison in the search is one integer compare; the Myers search runs on
 // two small cache-hot rows (no object per path, no linked-list components),
-// each finished row copied out for the backtrack; each cell takes the
-// further of its two candidates, the deletion on a tie, after clamping a
-// candidate that is no move at all to -2; the patch is built by pushing bare
-// pieces into one array and joining once.
+// storing a checkpoint row only every 64 depths instead of copying every
+// row out, and the backtrack recomputes just the triangle of rows around
+// the path's diagonal from each checkpoint; each cell takes the further of
+// its two candidates, the deletion on a tie, after clamping a candidate
+// that is no move at all to -2, and carries the up value forward as the
+// next cell's down, one row load per cell instead of two; the patch is
+// built as one rope string, a line at a time.
 
 /** The patch's first word. */
 const FORMAT = 'makefun-diff/1';
@@ -118,11 +121,20 @@ function tokenize(text, map, bareMap) {
  * candidates (a deletion's x, or an insertion's), the deletion on a tie,
  * after clamping a candidate that is no move at all to -2; the two slots
  * just outside the previous row are pre-filled with -2, so the edge
- * diagonals need no guard. Each finished row is copied out into `rows` (row
- * d holds 2d+1 slots, diagonal k at index k + d), and the backtrack replays
- * the exact choices the forward search made, so the script is the first
- * path the forward search reaches both ends with.
+ * diagonals need no guard. Instead of copying every finished row out for
+ * the backtrack (one allocation per depth, the old cost), it stores a
+ * checkpoint row every CKPT depths; the backtrack then walks down one
+ * segment at a time, recomputing just the triangle of rows around the
+ * path's diagonal from the segment's checkpoint row: a segment of height h
+ * costs h*h cells, so the whole backtrack costs about D*CKPT cells against
+ * the forward search's D*D/2. Every recomputed value is the forward
+ * search's own value (a row's cone only ever reads the cone of the row
+ * below it, and diagonals outside a checkpoint row's own range have no
+ * path, NONE), so the script is the same first path the forward search
+ * reaches both ends with.
  */
+const CKPT = 64;
+
 function diffMiddle(a, b, runs) {
   const N = a.length;
   const M = b.length;
@@ -139,7 +151,8 @@ function diffMiddle(a, b, runs) {
   const W = 2 * OFF + 1;
   let prv = new Int32Array(W);
   let cur = new Int32Array(W);
-  const rows = [];
+  // ckpt[j] is the row at depth j*CKPT, diagonal k at index k + j*CKPT.
+  const ckpt = [];
 
   // Depth 0: the snake from (-1, -1) along diagonal 0.
   let x = -1;
@@ -149,7 +162,7 @@ function diffMiddle(a, b, runs) {
     y++;
   }
   prv[OFF] = x;
-  rows.push(new Int32Array([x]));
+  ckpt.push(new Int32Array([x]));
   let D = -1;
   let endK = 0;
   if (x + 1 >= N && y + 1 >= M) {
@@ -160,41 +173,44 @@ function diffMiddle(a, b, runs) {
     const base = OFF - d;
     prv[base - 1] = NONE;
     prv[base + 2 * d + 1] = NONE;
-    let ipD = base - 1;
-    let ipU = base + 1;
-    let ic = base;
-    for (let k = -d; k <= d; k += 2, ipD += 2, ipU += 2, ic += 2) {
-      const down = prv[ipD];
+    // down(k+2) is V(k+1), the up of this cell: carry it forward, one load
+    // per cell instead of two.
+    let down = prv[base - 1];
+    for (let k = -d, ipU = base + 1, ic = base; k <= d; k += 2, ipU += 2, ic += 2) {
       const up = prv[ipU];
       const td = down + 1;
       const xd = td >= 0 && td < N ? td : -2;
       const xi = up >= -1 && up - k < M ? up : -2;
       if (xd === -2 && xi === -2) {
         cur[ic] = NONE;
-        continue;
+      } else {
+        const xx = xd >= xi ? xd : xi;
+        let x1 = xx + 1;
+        let y1 = xx - k + 1;
+        while (x1 < N && y1 < M && a[x1] === b[y1]) {
+          x1++;
+          y1++;
+        }
+        cur[ic] = x1 - 1;
+        if (x1 >= N && y1 >= M) {
+          D = d;
+          endK = k;
+          break;
+        }
       }
-      const xx = xd >= xi ? xd : xi;
-      let x1 = xx + 1;
-      let y1 = xx - k + 1;
-      while (x1 < N && y1 < M && a[x1] === b[y1]) {
-        x1++;
-        y1++;
-      }
-      cur[ic] = x1 - 1;
-      if (x1 >= N && y1 >= M) {
-        D = d;
-        endK = k;
-        break;
-      }
+      down = up;
     }
-    rows.push(cur.slice(base, base + 2 * d + 1));
+    if (d % CKPT === 0) ckpt.push(cur.slice(base, base + 2 * d + 1));
     const t = prv;
     prv = cur;
     cur = t;
   }
 
   // Backtrack from the end point (N-1, M-1) on diagonal endK at depth D,
-  // collecting runs in reverse, then flip them into order.
+  // one checkpoint segment at a time, collecting runs in reverse.
+  // Triangle scratch: row r (r depths below the segment top) holds 2r+1
+  // slots at offset r*r, diagonal k at r*r + (k - (kTop - r)) / 2.
+  const tri = new Int32Array(CKPT * CKPT + 2 * CKPT + 1);
   const rev = [];
   const pushRev = (kind, count) => {
     const last = rev[rev.length - 1];
@@ -204,41 +220,76 @@ function diffMiddle(a, b, runs) {
   x = N - 1;
   y = M - 1;
   let k = endK;
-  for (let d = D; d >= 1; d--) {
-    const row = rows[d - 1];
-    const down = k === -d ? NONE : row[k + d - 2];
-    const up = k === d ? NONE : row[k + d];
-    const canDel = down !== NONE && down + 1 < N;
-    const canIns = up !== NONE && up - k < M;
-    let del;
-    let px;
-    let snakeFrom;
-    if (canDel && (!canIns || down + 1 >= up)) {
-      del = true;
-      px = down;
-      snakeFrom = down + 1;
-    } else {
-      del = false;
-      px = up;
-      snakeFrom = up;
+  let dTop = D;
+  while (dTop > 0) {
+    const d0 = Math.floor((dTop - 1) / CKPT) * CKPT;
+    const R = dTop - d0;
+    const kTop = k;
+    // Copy the checkpoint row's cone into triangle row R; diagonals outside
+    // the checkpoint row's own range [-d0, d0] have no path: NONE.
+    const crow = ckpt[d0 / CKPT];
+    for (let s = 0, kk = kTop - R; kk <= kTop + R; kk += 2, s++) {
+      tri[R * R + s] = kk >= -d0 && kk <= d0 ? crow[kk + d0] : NONE;
     }
-    const snake = x - snakeFrom;
-    if (snake > 0) pushRev(KEEP, snake);
-    pushRev(del ? DELETE : INSERT, 1);
-    x = px;
-    y = px - (del ? k - 1 : k + 1);
-    k = del ? k - 1 : k + 1;
+    // Recompute rows R-1 down to 0 (depths d0+1 to dTop) inside the cone.
+    for (let r = R - 1; r >= 0; r--) {
+      const upBase = (r + 1) * (r + 1);
+      const upLo = kTop - (r + 1);
+      const base = r * r;
+      let down = tri[upBase + (kTop - r - 1 - upLo) / 2];
+      for (let s = 0, kk = kTop - r, iu = upBase + 1; kk <= kTop + r; kk += 2, s++, iu++) {
+        const up = tri[iu];
+        const td = down + 1;
+        const xd = td >= 0 && td < N ? td : -2;
+        const xi = up >= -1 && up - kk < M ? up : -2;
+        if (xd === -2 && xi === -2) {
+          tri[base + s] = NONE;
+        } else {
+          const xx = xd >= xi ? xd : xi;
+          let x1 = xx + 1;
+          let y1 = xx - kk + 1;
+          while (x1 < N && y1 < M && a[x1] === b[y1]) {
+            x1++;
+            y1++;
+          }
+          tri[base + s] = x1 - 1;
+        }
+        down = up;
+      }
+    }
+    // Backtrack through this segment: depths dTop down to d0+1.
+    for (let d = dTop; d > d0; d--) {
+      const r = dTop - d;
+      const pBase = (r + 1) * (r + 1);
+      const pLo = kTop - (r + 1);
+      const down = k === -d ? NONE : tri[pBase + (k - 1 - pLo) / 2];
+      const up = k === d ? NONE : tri[pBase + (k + 1 - pLo) / 2];
+      const canDel = down !== NONE && down + 1 < N;
+      const canIns = up !== NONE && up - k < M;
+      let del;
+      let px;
+      let snakeFrom;
+      if (canDel && (!canIns || down + 1 >= up)) {
+        del = true;
+        px = down;
+        snakeFrom = down + 1;
+      } else {
+        del = false;
+        px = up;
+        snakeFrom = up;
+      }
+      const snake = x - snakeFrom;
+      if (snake > 0) pushRev(KEEP, snake);
+      pushRev(del ? DELETE : INSERT, 1);
+      x = px;
+      y = px - (del ? k - 1 : k + 1);
+      k = del ? k - 1 : k + 1;
+    }
+    dTop = d0;
   }
   // The depth-0 snake, from (-1, -1) to the point the loop left behind.
   if (x + 1 > 0) pushRev(KEEP, x + 1);
   for (let i = rev.length - 1; i >= 0; i--) runs.push(rev[i]);
-}
-
-/** One output line: its op, the line, a newline, and "%" on a line of its own when it had none. */
-function pushLine(out, op, parts, i, n, bare) {
-  out.push(op);
-  if (i === n - 1 && bare) out.push(parts[i], '\n%\n');
-  else out.push(parts[i], '\n');
 }
 
 /** The patch for runs over the tokenized texts A (old) and B (new). */
@@ -286,7 +337,13 @@ function buildPatch(runs, A, B) {
     else hunks.push([c]);
   }
 
-  const out = [`${FORMAT} old=${n} new=${m} hunks=${hunks.length} deleted=${deleted} inserted=${inserted}\n`];
+  // One rope string: a line is its op, the line, a newline, and "%" on a
+  // line of its own when it had none.
+  const line = (op, parts, i, nn, bare) => {
+    if (i === nn - 1 && bare) return op + parts[i] + '\n%\n';
+    return op + parts[i] + '\n';
+  };
+  let out = `${FORMAT} old=${n} new=${m} hunks=${hunks.length} deleted=${deleted} inserted=${inserted}\n`;
   for (const h of hunks) {
     const first = h[0];
     const last = h[h.length - 1];
@@ -295,17 +352,17 @@ function buildPatch(runs, A, B) {
     const after = Math.min(CONTEXT, n - (last.o + last.dels));
     const oldEnd = last.o + last.dels + after;
     const newEnd = last.p + last.ins + after;
-    out.push(`@ ${oldStart + 1} ${oldEnd - oldStart} ${newStart + 1} ${newEnd - newStart}\n`);
+    out += `@ ${oldStart + 1} ${oldEnd - oldStart} ${newStart + 1} ${newEnd - newStart}\n`;
     let at = oldStart;
     for (const c of h) {
-      for (; at < c.o; at++) pushLine(out, '=', A.parts, at, n, A.bare);
-      for (let i = 0; i < c.dels; i++) pushLine(out, '-', A.parts, c.o + i, n, A.bare);
-      for (let i = 0; i < c.ins; i++) pushLine(out, '+', B.parts, c.p + i, m, B.bare);
+      for (; at < c.o; at++) out += line('=', A.parts, at, n, A.bare);
+      for (let i = 0; i < c.dels; i++) out += line('-', A.parts, c.o + i, n, A.bare);
+      for (let i = 0; i < c.ins; i++) out += line('+', B.parts, c.p + i, m, B.bare);
       at = c.o + c.dels;
     }
-    for (; at < oldEnd; at++) pushLine(out, '=', A.parts, at, n, A.bare);
+    for (; at < oldEnd; at++) out += line('=', A.parts, at, n, A.bare);
   }
-  return out.join('');
+  return out;
 }
 
 /** makefun-diff 1.0.0's answer for one case's input. */
